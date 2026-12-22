@@ -1,0 +1,510 @@
+# CircleCI heavy suites — mirror of .github/workflows/ci.yml (GitHub Actions).
+#
+# Prepared WITHOUT a CircleCI account: no deploy, no contexts, no real
+# secrets (every value below is a fake CI-only value, same as the GitHub
+# workflow). Triggers are deliberately narrow: only pushes to main and
+# to ci-verify-* branches run anything (every job's branch filter
+# below); all other branches create a pipeline with no workflows.
+#
+# DEPENDENCY: the frontend / e2e / python-full jobs reuse the shared
+# harness scripts in .github/ci/ (run-e2e.sh, stack.sh, fake-storage.py,
+# check-frontend-blocks.py) instead of copying their logic here, so the
+# two CI systems cannot diverge. Those scripts live on the
+# ci-github-actions branch and are NOT in f9e604e (the base of this
+# branch), so merge ci-github-actions into main BEFORE (or together
+# with) this branch; until then those jobs fail fast with a clear
+# message (see the "Require shared CI harness" step). The unit job does
+# not need the scripts.
+#
+# Each job runs on its own separate executor (CircleCI gives every job
+# a fresh container); the e2e matrix expands to 4 parallel shard jobs,
+# each with its own Postgres 16 sidecar plus a second, separate
+# Postgres 16 sidecar on port 55432 for the dedicated translation-suite
+# databases (CircleCI #350: those suites refuse port 5432 by design and
+# skipped without TRANSLATION_*_TEST_DB_URL; run-e2e.sh creates one
+# fresh dedicated DB per translation suite on that sidecar and passes
+# A2_DB_URL + TRANSLATION_*_TEST_DB_URL to the jest process only).
+# Default pipeline = 7 parallel
+# jobs: lint + unit + frontend + e2e shards 0-3, plus Python FULL as
+# an 8th job in its own workflow, ON BY DEFAULT since adv2
+# 2026-12-21 (it was opt-in, so CircleCI gate numbers silently
+# excluded it). Branch filters below stay narrow (main + ci-verify-*)
+# which bounds the metered-credit cost; set run-python-full=false on
+# a manual trigger only to save credits on a non-gate run, and never
+# cite such a run as a full gate.
+# Lint is a default job on both systems and fails the pipeline on any
+# eslint error (adversarial audit 2026-12-21: CI had no lint).
+
+version: 2.1
+
+parameters:
+  run-python-full:
+    type: boolean
+    default: true
+    description: >-
+      Run Python FULL (backend/test-e2e.py) on CircleCI. ON by
+      default (adv2 2026-12-21): a gate run that skips it is not a
+      full gate. Set false only on a manual non-gate trigger to save
+      metered credits. The job raises the
+      global rate-limit caps to their hard ceilings (test stack only):
+      the suite bursts past the production 1200/min/IP default from one
+      IP, which used to surface as a 429 cascade around R14 and was
+      misread as a Cairo-day>=8 seed-suspension failure.
+  only-e2e-suite:
+    type: string
+    default: ''
+    description: >-
+      Run only this one Jest e2e suite (e.g. app, security-finish) in
+      shard 0; the other shards exit immediately. Empty = all suites,
+      sharded.
+
+executors:
+  node:
+    docker:
+      - image: cimg/node:24.24.0@sha256:e7374b23330ae94886184728a14a43c56cd1759754e0cc20db88b3fa04db07db
+        environment:
+          &fake-env # Fake CI-only values. Never put real credentials here.
+          OWNER_PASSWORD: ci-fake-owner-password
+          SEED_DEFAULT_PASSWORD: ci-fake-seed-password
+          JWT_SECRET: ci-fake-jwt-secret-not-real
+          DB_PASSWORD: ci-fake-pg-password
+          PGPASSWORD: ci-fake-pg-password
+          LEGACY_EMAIL: legacy-ci@example.com
+          LEGACY_PASSWORD: ci-fake-legacy-password
+          SUPABASE_SERVICE_ROLE_KEY: aaa.bbb.ccc
+          VAPID_SUBJECT: 'mailto:ci@example.com'
+          API_PORT: '3000'
+          FAKE_STORAGE_PORT: '3865'
+          DB_HOST: 127.0.0.1
+          DB_PORT: '5432'
+          DB_USER: diarbnegm
+          CI_LOG_DIR: /tmp/dn-ci-logs
+    resource_class: medium
+  node-postgres:
+    docker:
+      - image: cimg/node:24.24.0@sha256:e7374b23330ae94886184728a14a43c56cd1759754e0cc20db88b3fa04db07db
+        environment: *fake-env
+      # Secondary container: reachable from the primary at 127.0.0.1:5432
+      # (CircleCI docker executor shares one network namespace), which is
+      # exactly what .github/ci/stack.sh and run-e2e.sh expect.
+      - image: postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
+        environment:
+          POSTGRES_USER: diarbnegm
+          POSTGRES_PASSWORD: ci-fake-pg-password
+          POSTGRES_DB: postgres
+    resource_class: medium
+  # e2e only: main Postgres on 5432 + separate translation Postgres on
+  # 55432 (shared network namespace, so the second instance must listen
+  # on its own port). run-e2e.sh creates the dedicated per-suite
+  # translation databases on the 55432 instance; the translation suites'
+  # guard refuses 5432, so reusing the main instance is not an option.
+  node-postgres-translation:
+    docker:
+      - image: cimg/node:24.24.0@sha256:e7374b23330ae94886184728a14a43c56cd1759754e0cc20db88b3fa04db07db
+        environment: *fake-env
+      - image: postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
+        environment:
+          POSTGRES_USER: diarbnegm
+          POSTGRES_PASSWORD: ci-fake-pg-password
+          POSTGRES_DB: postgres
+      - image: postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
+        command: postgres -c port=55432
+        environment:
+          POSTGRES_USER: diarbnegm
+          POSTGRES_PASSWORD: ci-fake-pg-password
+          POSTGRES_DB: postgres
+    resource_class: medium
+
+commands:
+  ensure-tools:
+    parameters:
+      check:
+        type: string
+        default: 'python3 curl'
+      packages:
+        type: string
+        default: 'python3 curl tzdata'
+    steps:
+      - run:
+          name: Ensure tools (<< parameters.check >>)
+          command: |
+            missing=0
+            for b in << parameters.check >>; do
+              command -v "$b" >/dev/null 2>&1 || missing=1
+            done
+            # Supply-adv5 P2-4: package names are interpolated into
+            # the shell below — refuse anything that is not a plain
+            # apt package token, so a future call site passing an
+            # external value cannot become command injection.
+            for pkg in << parameters.packages >>; do
+              case "$pkg" in
+                *[!a-z0-9+.-]*|'') echo "ensure-tools: refusing non-package token: $pkg" >&2; exit 1 ;;
+              esac
+            done
+            if [ "$missing" = "1" ]; then
+              if command -v sudo >/dev/null 2>&1; then
+                sudo apt-get update -qq
+                sudo apt-get install -y -qq --no-install-recommends << parameters.packages >>
+              else
+                apt-get update -qq
+                apt-get install -y -qq --no-install-recommends << parameters.packages >>
+              fi
+            fi
+            for b in << parameters.check >>; do command -v "$b"; done
+            python3 -c "from zoneinfo import ZoneInfo; print(ZoneInfo('Africa/Cairo'))"
+
+  require-shared-harness:
+    steps:
+      - run:
+          name: Require shared CI harness (.github/ci from ci-github-actions)
+          command: |
+            for f in .github/ci/run-e2e.sh .github/ci/stack.sh \
+                     .github/ci/fake-storage.py .github/ci/check-frontend-blocks.py; do
+              if [ ! -f "$f" ]; then
+                echo "MISSING $f"
+                echo "Merge the ci-github-actions branch first: this config"
+                echo "deliberately reuses .github/ci/ instead of copying it."
+                exit 1
+              fi
+            done
+            echo "shared harness present"
+
+  install-backend:
+    steps:
+      - restore_cache:
+          keys:
+            - npm-v2-{{ .Branch }}-{{ checksum "backend/package-lock.json" }}
+      - run:
+          name: Install + build backend
+          command: |
+            cd backend
+            npm ci --ignore-scripts
+            npm rebuild bcrypt @parcel/watcher
+            npm run build
+          no_output_timeout: 30m
+      - save_cache:
+          key: npm-v2-{{ .Branch }}-{{ checksum "backend/package-lock.json" }}
+          paths:
+            - ~/.npm
+
+  generate-vapid:
+    steps:
+      - run:
+          name: Generate throwaway VAPID keys
+          command: |
+            cd backend
+            umask 077
+            node -e "const k=require('web-push').generateVAPIDKeys();console.log('export VAPID_PUBLIC_KEY='+k.publicKey);console.log('export VAPID_PRIVATE_KEY='+k.privateKey)" > "$HOME/.vapid-env"
+            chmod 600 "$HOME/.vapid-env"
+            echo '. "$HOME/.vapid-env"' >> "$BASH_ENV"
+
+  wait-postgres:
+    steps:
+      - run:
+          name: Wait for Postgres
+          command: |
+            for i in $(seq 1 60); do
+              if psql -h 127.0.0.1 -p 5432 -U diarbnegm -d postgres -tAc 'select 1' >/dev/null 2>&1; then
+                echo "postgres up"
+                exit 0
+              fi
+              sleep 2
+            done
+            echo "postgres did not come up"
+            exit 1
+
+  wait-translation-postgres:
+    steps:
+      - run:
+          name: Wait for translation Postgres (55432)
+          command: |
+            for i in $(seq 1 60); do
+              if psql -h 127.0.0.1 -p 55432 -U diarbnegm -d postgres -tAc 'select 1' >/dev/null 2>&1; then
+                echo "translation postgres up"
+                exit 0
+              fi
+              sleep 2
+            done
+            echo "translation postgres did not come up"
+            exit 1
+
+jobs:
+  lint:
+    executor: node
+    steps:
+      - checkout
+      - restore_cache:
+          keys:
+            - npm-v2-{{ .Branch }}-{{ checksum "backend/package-lock.json" }}
+      - run:
+          name: Install backend dependencies (lint only, no build)
+          command: |
+            cd backend
+            npm ci --ignore-scripts
+          no_output_timeout: 30m
+      - save_cache:
+          key: npm-v2-{{ .Branch }}-{{ checksum "backend/package-lock.json" }}
+          paths:
+            - ~/.npm
+      - run:
+          # npm run lint also eslint-lints the inline <script> blocks
+          # of frontend/index.html (tools/lint-frontend-inline.mjs).
+          name: Lint (eslint, backend + root tools/frontend/sw.js + inline index.html JS)
+          command: |
+            cd backend
+            npm run lint
+          no_output_timeout: 30m
+
+  unit:
+    executor: node
+    steps:
+      - checkout
+      - install-backend
+      - run:
+          name: Unit tests (jest, backend/src)
+          shell: /bin/bash -eo pipefail
+          command: |
+            cd backend
+            # CircleCI medium has 4 GB total: one worker + a 3 GB heap
+            # avoids the worker SIGKILL seen with 2 x 4 GB heaps, and
+            # workerIdleMemoryLimit recycles the worker before the heap
+            # accumulates to OOM across 304 suites (proven locally:
+            # without it the run aborts at ~270 suites).
+            NODE_OPTIONS='--max-old-space-size=3072' \
+              ./node_modules/.bin/jest --maxWorkers=1 --workerIdleMemoryLimit=512MB 2>&1 | tee /tmp/unit.log
+          no_output_timeout: 60m
+      - run:
+          name: Unit log excerpt (job result is the verdict)
+          when: always
+          command: |
+            echo "Log excerpt only — the Unit job result is the verdict."
+            grep -E '^(Test Suites|Tests):' /tmp/unit.log || { echo "ERROR: no jest summary in unit log — summary integrity failure"; exit 1; }
+            # ADV4 P2-4: ANY skipped/todo unit test fails the job
+            # (same rule run-e2e.sh applies to every e2e suite).
+            if grep -E '^Tests:.*(skipped|todo)' /tmp/unit.log; then
+              echo "ERROR: skipped/todo unit tests present — ANY skipped test fails the unit job"
+              exit 1
+            fi
+      - store_artifacts:
+          path: /tmp/unit.log
+          destination: unit-log
+          when: always
+
+  frontend:
+    executor: node
+    steps:
+      - checkout
+      - require-shared-harness
+      - ensure-tools
+      - run:
+          # Syntax only here; eslint over the same inline blocks runs
+          # in the lint job. Do not read this job alone as linted.
+          name: Inline script blocks syntax (frontend/index.html; eslint in lint job)
+          command: python3 .github/ci/check-frontend-blocks.py frontend/index.html
+      - run:
+          name: Service worker syntax
+          command: node --check frontend/sw.js
+      - run:
+          # F-04/F-03: registry + i18n gates (the Chrome harness
+          # runner runs on GitHub Actions, whose image ships Chrome;
+          # this executor does not — see docs/screen-registry.md).
+          name: Screen registry + English coverage gates
+          command: |
+            node tools/check-screen-registry.mjs
+            # 49 = documented exclusions only (see i18n-coverage-gaps spec)
+            node tools/i18n-coverage.mjs --max-untranslated=49 --strict-duplicates
+
+  e2e:
+    parameters:
+      shard:
+        type: integer
+    executor: node-postgres-translation
+    environment:
+      ONLY_SUITE: << pipeline.parameters.only-e2e-suite >>
+      # Separate translation Postgres sidecar (see executor above);
+      # run-e2e.sh derives the jest-only TRANSLATION_*_TEST_DB_URL
+      # values from this. Never set those URLs (or A2_DB_URL) here.
+      TRANSLATION_DB_HOST: 127.0.0.1
+      TRANSLATION_DB_PORT: '55432'
+      TRANSLATION_DB_USER: diarbnegm
+    steps:
+      - checkout
+      - run:
+          name: Prepare log dir
+          command: mkdir -p /tmp/dn-ci-logs
+      - require-shared-harness
+      - ensure-tools:
+          check: 'python3 curl psql'
+          packages: 'python3 curl tzdata postgresql-client-16'
+      - wait-postgres
+      - wait-translation-postgres
+      - install-backend
+      - generate-vapid
+      - run:
+          # run-e2e.sh gives every suite a FRESH database (stack.sh fresh:
+          # drop + create + uuid shim + seeded boot) and appends
+          # security-finish LAST in the last shard (3), because it locks
+          # the owner email for 15 minutes. Sharding is alphabetical
+          # round-robin over all suites, same as GitHub Actions.
+          name: Run e2e shard << parameters.shard >>/4 (fresh DB per suite, security-finish last)
+          command: |
+            if [ -n "$ONLY_SUITE" ] && [ "<< parameters.shard >>" != "0" ]; then
+              echo "skipping shard << parameters.shard >> (single-suite mode: $ONLY_SUITE)"
+              exit 0
+            fi
+            bash .github/ci/run-e2e.sh << parameters.shard >> 4
+          no_output_timeout: 180m
+      - store_artifacts:
+          path: /tmp/dn-ci-logs
+          destination: e2e-logs-shard<< parameters.shard >>
+          when: always
+
+  python-full:
+    executor: node-postgres
+    environment:
+      DB_NAME: diarbnegm_ci_python
+      E2E_BASE: http://127.0.0.1:3000
+      PGPORT: '5432'
+      # Test-stack only: Python FULL makes >1200 requests/min from one
+      # IP; at the production default the global limiter 429s
+      # mid-suite (R14, then cascade). Ceilings per
+      # backend/src/rate-limit-window.ts; prod config refuses values
+      # above them, so this cannot leak into production. Same values
+      # as the GitHub Actions python-full job.
+      GLOBAL_RATE_LIMIT_IP: '12000'
+      GLOBAL_RATE_LIMIT_USER: '6000'
+    steps:
+      - checkout
+      - run:
+          name: Prepare log file
+          command: touch /tmp/python-full.log
+      - require-shared-harness
+      - ensure-tools:
+          check: 'python3 curl psql'
+          packages: 'python3 curl tzdata postgresql-client-16'
+      - wait-postgres
+      - install-backend
+      - generate-vapid
+      - run:
+          name: Boot fresh seeded backend and run Python FULL
+          shell: /bin/bash -eo pipefail
+          command: |
+            bash .github/ci/stack.sh start-storage
+            bash .github/ci/stack.sh fresh diarbnegm_ci_python
+            cd backend
+            python3 test-e2e.py 2>&1 | tee /tmp/python-full.log
+          no_output_timeout: 120m
+      - run:
+          name: Python FULL log excerpt (job result is the verdict)
+          when: always
+          command: |
+            echo "Log excerpt only — the Python FULL job result is the verdict; PASS/FAIL below are log-line counts, not the suite total."
+            echo "PASS lines: $(grep -c '^PASS ' /tmp/python-full.log || true)"
+            echo "FAIL lines: $(grep -c '^FAIL ' /tmp/python-full.log || true)"
+            grep -E '^[0-9]+/[0-9]+ checks passed$' /tmp/python-full.log || { echo "ERROR: no final checks-passed line in Python FULL log — summary integrity failure"; exit 1; }
+            tail -n 5 /tmp/python-full.log || true
+      - store_artifacts:
+          path: /tmp/python-full.log
+          destination: python-full-log
+          when: always
+
+  supplychain:
+    executor: node
+    steps:
+      - checkout
+      - run:
+          name: Pin + secret scan (actions SHA, image digests, leaked keys)
+          command: bash .github/ci/supplychain-check.sh
+      - run:
+          name: npm audit — production deps (hard gate, high+)
+          command: |
+            cd backend
+            npm audit --package-lock-only --omit=dev --audit-level=high
+      - run:
+          name: npm audit — all deps incl. dev (report only)
+          command: |
+            cd backend
+            npm audit --package-lock-only --audit-level=high || echo "dev-inclusive audit findings above (non-blocking; prod gate already passed)"
+      - run:
+          name: Generate SBOM (CycloneDX, from lockfile)
+          command: |
+            cd backend
+            npm sbom --package-lock-only --sbom-format cyclonedx > /tmp/diarb-negm-sbom.cdx.json
+            node ../.github/ci/sbom-merge.mjs /tmp/diarb-negm-sbom.cdx.json
+            ls -l /tmp/diarb-negm-sbom.cdx.json
+      - store_artifacts:
+          path: /tmp/diarb-negm-sbom.cdx.json
+          destination: sbom-cyclonedx
+
+  # Coverage-infra P2-8/P2-6: aggregator so the CircleCI workflow
+  # has one honest gate result (Python FULL is its own workflow
+  # below; GitHub CI remains authoritative for Trivy/CodeQL).
+  summary:
+    docker:
+      - image: cimg/node:24.24.0@sha256:e7374b23330ae94886184728a14a43c56cd1759754e0cc20db88b3fa04db07db
+    resource_class: medium
+    steps:
+      - run:
+          name: Gate summary (all heavy-suites jobs succeeded)
+          command: echo "summary OK - lint/unit/frontend/supplychain/e2e shards all succeeded (requires enforced by workflow)"
+
+workflows:
+  heavy-suites:
+    jobs:
+      - supplychain:
+          filters:
+            branches:
+              only:
+                - main
+                - /^ci-verify-.*/
+      - lint:
+          filters:
+            branches:
+              only:
+                - main
+                - /^ci-verify-.*/
+      - unit:
+          filters:
+            branches:
+              only:
+                - main
+                - /^ci-verify-.*/
+      - frontend:
+          filters:
+            branches:
+              only:
+                - main
+                - /^ci-verify-.*/
+      # 4 parallel shard jobs, each on its own executor + Postgres.
+      # No `requires`: lint, unit, frontend and all shards start together.
+      - e2e:
+          name: e2e-shard-<< matrix.shard >>
+          matrix:
+            parameters:
+              shard: [0, 1, 2, 3]
+          filters:
+            branches:
+              only:
+                - main
+                - /^ci-verify-.*/
+      - summary:
+          requires: [supplychain, lint, unit, frontend, e2e-shard-0, e2e-shard-1, e2e-shard-2, e2e-shard-3]
+          filters:
+            branches:
+              only:
+                - main
+                - /^ci-verify-.*/
+
+  # Separate workflow, ON BY DEFAULT (run-python-full defaults true);
+  # only an explicit manual run-python-full=false skips it, and such
+  # a run is not a full gate. Cite which system a Python FULL number
+  # came from.
+  python-full:
+    when: << pipeline.parameters.run-python-full >>
+    jobs:
+      - python-full:
+          filters:
+            branches:
+              only:
+                - main
+                - /^ci-verify-.*/

@@ -1,0 +1,26 @@
+node_modules/
+dist/
+mail-outbox/
+# Secrets — never commit (supplychain P2-7). Examples stay tracked.
+.env
+.env.*
+!.env.example
+!**/.env.example
+!**/.env.*.example
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*.enc
+credentials*.json
+service-account*.json
+
+# Python bytecode (supply-adv5 P2-7: committed .pyc removed)
+__pycache__/
+*.pyc
+
+# Jest transform cache (harness fix 2026-12-21: /tmp is a 512M tmpfs on the VM;
+# the default cache there filled it and suites died with ENOSPC at import)
+backend/.jest-cache/

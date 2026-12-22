@@ -1,0 +1,44 @@
+-- i18n-extra 2026-12-21 (P1-5/P1-6/P2-5/P2-6): أعمدة توائم/لغة
+-- مستخدم/نسخة قاموس. لا جداول جديدة؛ RLS مفعّل أصلًا على كل
+-- الجداول دي ويُعاد تأكيده صراحة تحت (قاعدة كل جدول جديد).
+ALTER TABLE IF EXISTS public.users ADD COLUMN IF NOT EXISTS "preferredLang" varchar;
+ALTER TABLE IF EXISTS public.products ADD COLUMN IF NOT EXISTS "sizesEn" jsonb;
+ALTER TABLE IF EXISTS public.addresses ADD COLUMN IF NOT EXISTS "labelEn" varchar;
+ALTER TABLE IF EXISTS public.addresses ADD COLUMN IF NOT EXISTS "labelAr" varchar;
+ALTER TABLE IF EXISTS public.order_items ADD COLUMN IF NOT EXISTS "nameSnapshotEn" varchar;
+ALTER TABLE IF EXISTS public.order_messages ADD COLUMN IF NOT EXISTS "bodyEn" text;
+ALTER TABLE IF EXISTS public.order_messages ADD COLUMN IF NOT EXISTS "bodyAr" text;
+ALTER TABLE IF EXISTS public.couriers ADD COLUMN IF NOT EXISTS "coverageAreasEn" jsonb;
+ALTER TABLE IF EXISTS public.subscription_plans ADD COLUMN IF NOT EXISTS "featuresEn" jsonb;
+ALTER TABLE IF EXISTS public.roles ADD COLUMN IF NOT EXISTS "nameEn" varchar;
+ALTER TABLE IF EXISTS public.roles ADD COLUMN IF NOT EXISTS "nameAr" varchar;
+ALTER TABLE IF EXISTS public.roles ADD COLUMN IF NOT EXISTS "descriptionEn" varchar;
+ALTER TABLE IF EXISTS public.roles ADD COLUMN IF NOT EXISTS "descriptionAr" varchar;
+ALTER TABLE IF EXISTS public.reviews ADD COLUMN IF NOT EXISTS "commentEn" text;
+ALTER TABLE IF EXISTS public.reviews ADD COLUMN IF NOT EXISTS "commentAr" text;
+ALTER TABLE IF EXISTS public.support_tickets ADD COLUMN IF NOT EXISTS "subjectEn" varchar;
+ALTER TABLE IF EXISTS public.support_tickets ADD COLUMN IF NOT EXISTS "subjectAr" varchar;
+ALTER TABLE IF EXISTS public.support_tickets ADD COLUMN IF NOT EXISTS "descriptionEn" text;
+ALTER TABLE IF EXISTS public.support_tickets ADD COLUMN IF NOT EXISTS "descriptionAr" text;
+ALTER TABLE IF EXISTS public.ticket_replies ADD COLUMN IF NOT EXISTS "bodyEn" text;
+ALTER TABLE IF EXISTS public.ticket_replies ADD COLUMN IF NOT EXISTS "bodyAr" text;
+ALTER TABLE IF EXISTS public.service_requests ADD COLUMN IF NOT EXISTS "typeEn" varchar;
+ALTER TABLE IF EXISTS public.service_requests ADD COLUMN IF NOT EXISTS "typeAr" varchar;
+ALTER TABLE IF EXISTS public.service_requests ADD COLUMN IF NOT EXISTS "areaEn" varchar;
+ALTER TABLE IF EXISTS public.service_requests ADD COLUMN IF NOT EXISTS "areaAr" varchar;
+ALTER TABLE IF EXISTS public.service_requests ADD COLUMN IF NOT EXISTS "descriptionEn" text;
+ALTER TABLE IF EXISTS public.service_requests ADD COLUMN IF NOT EXISTS "descriptionAr" text;
+ALTER TABLE IF EXISTS public.content_translations ADD COLUMN IF NOT EXISTS "dictVersion" varchar(64);
+ALTER TABLE IF EXISTS public.users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS public.products ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS public.addresses ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS public.order_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS public.order_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS public.couriers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS public.subscription_plans ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS public.roles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS public.reviews ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS public.support_tickets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS public.ticket_replies ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS public.service_requests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS public.content_translations ENABLE ROW LEVEL SECURITY;

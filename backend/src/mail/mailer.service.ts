@@ -1,0 +1,721 @@
+import {
+  Injectable,
+  Logger,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import { redactLogString } from '../observability';
+import * as nodemailer from 'nodemailer';
+import * as dns from 'dns';
+import * as net from 'net';
+import * as fs from 'fs';
+import * as path from 'path';
+import { randomBytes } from 'crypto';
+import {} from '../common';
+import { isUndeliverableEmailDomain } from '../email-domain';
+import { isProductionLike, testAffordancesAllowed } from '../prod-env';
+import { opsBool } from '../env-bool';
+
+/**
+ * R35 — real email for activation codes (Ahmed 2026-12-02: «عاوز كل
+ * حاجة حقيقية حتى الايميل يكون حقيقي مش وهمي»).
+ *
+ * Provider: Gmail SMTP via app password — smtp.gmail.com:587
+ * (MAIL_HOST / MAIL_PORT / MAIL_SECURE / MAIL_USER / MAIL_PASS /
+ * MAIL_FROM all live in Railway env vars only; see backend/EMAIL.md).
+ * The transport is plain SMTP via nodemailer, so any other SMTP
+ * provider works by changing env vars only — no code change.
+ *
+ * R49 — FORCE IPv4 (Ahmed's live failure 2026-12-05: POST
+ * /auth/register-email returned 500 «Connection timeout» on both
+ * 587 and 465; no activation email ever arrived). Root cause:
+ * nodemailer resolves the SMTP host itself with raw DNS queries
+ * (dns.Resolver.resolve4/resolve6) and connects to the FIRST
+ * address its container DNS returns — in a sandboxed container
+ * (Railway, and this VM's egress proxy too) that address can be an
+ * IPv6 address with no route, or a gateway/proxy IP that drops raw
+ * TCP, so the connect times out even though the host HAS a working
+ * IPv4 address. Passing a `lookup` option did NOT help then:
+ * nodemailer 6.10.1 had no such transport option (it built its own
+ * connect opts and resolved the host before net.connect).
+ * nodemailer 10.6.6 (dependency remediation, slice C) does expose
+ * `lookup`/`servername` in its bundled types, but the literal-IPv4
+ * path below is retained unchanged and re-verified against 10.6.6
+ * (mailer.service.spec.ts) rather than switching transport
+ * strategy inside a dependency bump. So we
+ * resolve the host to IPv4 OURSELVES with getaddrinfo
+ * (dns.lookup family 4 — the same resolver the DB driver uses, and
+ * the one that honours /etc/hosts) and hand nodemailer a literal
+ * IPv4 address as `host`, with `tls.servername` set to the real
+ * hostname so TLS SNI and certificate verification still use it.
+ * Resolution is fresh on every send (no cached IP can go stale).
+ * Verified locally: with a dual-stack hostname and an IPv4-only
+ * SMTP stub, the old code connected to the container-DNS address
+ * and failed, while the fixed code connected to 127.0.0.1 and sent.
+ * If Railway still times out after this fix, the cause is outbound
+ * SMTP being blocked at the network level (not DNS) — the only
+ * remaining route then is an HTTPS email API, not more SMTP tuning.
+ *
+ * R50 — GMAIL API OVER HTTPS (2026-12-05): the migration off
+ * Railway. Verified 2026-12-05: NO no-card free host allows
+ * outbound SMTP to Gmail on 587 — Railway blocks SMTP on Free /
+ * Trial / Hobby plans (our own live failure), Render blocks ports
+ * 25/465/587 on free web services (official docs), Koyeb and
+ * Fly.io both require a credit card for a sustained free tier
+ * (Koyeb: $29 pre-auth hold; Fly.io: $1 starter credit only, $5/mo
+ * credit needs a card), and Zeabur's shared cluster takes no new
+ * projects since 15 Mar 2026. So the email fix CANNOT be "another
+ * host + SMTP": it has to be an HTTPS email API, which travels on
+ * port 443 and is never blocked. The Gmail API is the chosen one:
+ * the sender is Ahmed's own Gmail (no custom domain, no card, no
+ * third-party account approval — unlike Brevo/Mailjet, both closed),
+ * and it needs only three env vars (GMAIL_CLIENT_ID /
+ * GMAIL_CLIENT_SECRET / GMAIL_REFRESH_TOKEN, from a Google Cloud
+ * OAuth client — see backend/EMAIL.md). No new npm dependency:
+ * Node 24's global fetch does the two HTTPS calls (token refresh +
+ * messages.send). The code is the same activation email (same
+ * subject, same text/html, same 10-minute code) — only the
+ * transport changes.
+ *
+ * Transports, in order (R50):
+ *  0. Gmail API — when GMAIL_CLIENT_ID + GMAIL_CLIENT_SECRET +
+ *     GMAIL_REFRESH_TOKEN are all set. Used in production (Railway,
+ *     since R50 — the Render move was abandoned: Render demands a
+ *     card). It takes priority over SMTP whenever it is configured.
+ *  1. SMTP — when MAIL_HOST is set. Fallback only (blocked on
+ *     Railway Free/Trial and on Render free).
+ *  2. File outbox — explicit local dev/test on a non-production-like
+ *     env only (prod-env.ts). The email (including the code) is
+ *     appended as one JSON line to <MAIL_OUTBOX_DIR>/outbox.jsonl so
+ *     the E2E harness can retrieve it through the test-only endpoint
+ *     GET /auth/_test/last-code. NEVER used in production-like envs
+ *     (Railway markers count, NODE_ENV or not) or bare boots.
+ *  3. Fail closed — no real transport outside local dev/test:
+ *     sendActivationCode THROWS. The activation code must never fall
+ *     back to being returned in an API response (the R34 behaviour
+ *     this round removes).
+ *
+ * Secrets live ONLY in env vars (same pattern as DATABASE_URL on
+ * Railway). Nothing here reads or logs a code, a password or a key.
+ */
+/** Audit-resilience (Team O): nodemailer's defaults are a 2-minute
+ *  connect, 30s greeting and 10-minute socket timeout — an SMTP
+ *  outage therefore hung registration/resend for minutes (the Gmail
+ *  API path was already bounded at 15s). Bound SMTP the same way;
+ *  the caller already maps any failure to a retryable 503 and the
+ *  account survives for resend. */
+export const SMTP_TIMEOUTS = {
+  connectionTimeout: 10_000,
+  greetingTimeout: 10_000,
+  socketTimeout: 20_000,
+} as const;
+
+@Injectable()
+export class MailerService {
+  private readonly log = new Logger(MailerService.name);
+  private readonly from: string;
+  private readonly outboxDir: string;
+  private readonly smtpHost: string | undefined;
+  private readonly smtpPort: number;
+  private readonly smtpSecure: boolean;
+  private readonly smtpUser: string | undefined;
+  private readonly smtpPass: string;
+  // R50 — Gmail API (HTTPS) credentials. All three must be set for
+  // the Gmail API transport to activate; any one missing falls back
+  // to SMTP. Values live ONLY in env vars, never in git.
+  private readonly gmailClientId: string | undefined;
+  private readonly gmailClientSecret: string | undefined;
+  private readonly gmailRefreshToken: string | undefined;
+  private gmailAccessToken: { token: string; expiresAt: number } | null = null;
+  // Coverage-mail P2-10: checkTransport forced a token refresh per
+  // call with no rate limit; cache the diagnostic for 60s.
+  private transportCheckCache: {
+    at: number;
+    result: {
+      transport: 'gmail-api' | 'smtp' | 'none';
+      configured: boolean;
+      reachable: boolean;
+      stage: 'token-refresh' | 'smtp-connect' | 'not-configured';
+    };
+  } | null = null;
+  // Coverage-mail P2-10: global send ceiling (distinct-address
+  // flood burns Gmail quota/reputation; per-mailbox caps in auth
+  // do not bound distinct real addresses). Env-tunable.
+  private sendLog: Array<{ at: number; to: string }> = [];
+
+  // R51 — the Gmail API calls have NO timeout by default: a hung
+  // Google endpoint hangs the send forever server-side. The frontend
+  // aborts at 15 s and retries twice, so a hung send looks like ~48 s
+  // of dead UI and no email ever arrives (live R50 re-check 2026-12-05:
+  // resend ×2, no new email, no toast). Bound both calls to 15 s so a
+  // hung endpoint fails fast with a clear error the user can retry.
+  private static readonly GMAIL_API_TIMEOUT_MS = 15_000;
+
+  /** R51 — fetch with a hard timeout. On abort, throw a clear timeout
+   *  error (no token, code or response body ever leaks into it). */
+  private async gmailFetch(url: string, init: RequestInit): Promise<Response> {
+    const ctrl = new AbortController();
+    const timer = setTimeout(
+      () => ctrl.abort(),
+      MailerService.GMAIL_API_TIMEOUT_MS,
+    );
+    try {
+      // Adv5-sec P2-4: never follow redirects with the OAuth
+      // bearer / refresh-token body (fixed Google hosts only).
+      return await globalThis.fetch(url, {
+        ...init,
+        signal: ctrl.signal,
+        redirect: 'error',
+      });
+    } catch (e) {
+      if ((e as Error)?.name === 'AbortError') {
+        throw new Error('Gmail API request timed out after 15s');
+      }
+      throw e;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // اختر النقل عند الإقلاع: Gmail API إن وُجدت بياناته، وإلا SMTP إن ضُبط، وإلا ملف محلي في التطوير فقط.
+  constructor() {
+    this.from =
+      process.env.MAIL_FROM ?? 'Diarb Negm <no-reply@diarb-negm.local>';
+    this.outboxDir =
+      process.env.MAIL_OUTBOX_DIR ?? path.join(process.cwd(), 'mail-outbox');
+    this.smtpHost = process.env.MAIL_HOST || undefined;
+    this.smtpPort = Number(process.env.MAIL_PORT ?? 587);
+    // MAIL_SECURE=TRUE means secure (adv3 P2-1: literal 'true'
+    // comparison silently downgraded TLS); typo throws, prod gate
+    // refuses it at boot naming the variable.
+    this.smtpSecure = opsBool(process.env, 'MAIL_SECURE');
+    this.smtpUser = process.env.MAIL_USER || undefined;
+    this.smtpPass = process.env.MAIL_PASS ?? '';
+    this.gmailClientId = process.env.GMAIL_CLIENT_ID || undefined;
+    this.gmailClientSecret = process.env.GMAIL_CLIENT_SECRET || undefined;
+    this.gmailRefreshToken = process.env.GMAIL_REFRESH_TOKEN || undefined;
+  }
+
+  /** True when a real SMTP transport is configured. */
+  // هل النقل الحالي SMTP (طريق احتياطي)؟
+  isSmtp(): boolean {
+    return this.smtpHost !== undefined;
+  }
+
+  /**
+   * جولة إصلاح تدقيق الأدوار (F26) — تشخيص نقل البريد بلا إرسال
+   * أي بريد. فشل إرسال كود التفعيل حيًا (3 مرات، عبر عناوين مختلفة)
+   * مصدره طبقة الاعتماد لا كود النقل نفسه: النقل سليم برمجيًا،
+   * والفشل الحتمي عبر كل العناوين يعني أن الـ refresh token المخزّن
+   * غير صالح/منتهٍ أو أن Gmail API غير مفعّل لمشروع OAuth — أي
+   * إعداد في Railway، لا عطل كود. هذا الفحص يميّز الحالات:
+   * - gmail-api: يجدّد التوكن قسرًا (بلا كاش) فيثبت صلاحية الاعتماد
+   *   المخزّن فعلًا؛ فشل التجديد = stage 'token-refresh'.
+   * - smtp: يتحقق من الاتصال فقط (verify) بلا إرسال.
+   * - لا شيء مهيأ: stage 'not-configured'.
+   * لا يُعاد أي سر أو توكن أو نص استجابة أبدًا — النقل والمرحلة فقط.
+   */
+  async checkTransport(): Promise<{
+    transport: 'gmail-api' | 'smtp' | 'none';
+    configured: boolean;
+    reachable: boolean;
+    stage: 'token-refresh' | 'smtp-connect' | 'not-configured';
+  }> {
+    if (
+      this.transportCheckCache &&
+      Date.now() - this.transportCheckCache.at < 60_000
+    ) {
+      return this.transportCheckCache.result;
+    }
+    const result = await this.checkTransportUncached();
+    this.transportCheckCache = { at: Date.now(), result };
+    return result;
+  }
+
+  private async checkTransportUncached(): Promise<{
+    transport: 'gmail-api' | 'smtp' | 'none';
+    configured: boolean;
+    reachable: boolean;
+    stage: 'token-refresh' | 'smtp-connect' | 'not-configured';
+  }> {
+    if (this.isGmailApi()) {
+      try {
+        await this.getGmailAccessToken(true);
+        return {
+          transport: 'gmail-api',
+          configured: true,
+          reachable: true,
+          stage: 'token-refresh',
+        };
+      } catch {
+        return {
+          transport: 'gmail-api',
+          configured: true,
+          reachable: false,
+          stage: 'token-refresh',
+        };
+      }
+    }
+    if (this.smtpHost) {
+      try {
+        const transporter = await this.getTransporter();
+        await transporter.verify();
+        return {
+          transport: 'smtp',
+          configured: true,
+          reachable: true,
+          stage: 'smtp-connect',
+        };
+      } catch {
+        return {
+          transport: 'smtp',
+          configured: true,
+          reachable: false,
+          stage: 'smtp-connect',
+        };
+      }
+    }
+    return {
+      transport: 'none',
+      configured: false,
+      reachable: false,
+      stage: 'not-configured',
+    };
+  }
+
+  /** R50 — true when the Gmail API transport is fully configured. */
+  // هل النقل الحالي Gmail API (الطريق الحيّ على Railway/Render)؟
+  isGmailApi(): boolean {
+    return (
+      this.gmailClientId !== undefined &&
+      this.gmailClientSecret !== undefined &&
+      this.gmailRefreshToken !== undefined
+    );
+  }
+
+  /**
+   * R50 — exchange the stored refresh token for a short-lived Gmail
+   * access token (OAuth 2.0, HTTPS). The token is cached until
+   * shortly before it expires so a registration burst does not
+   * re-authenticate on every send. Only the HTTP status is ever put
+   * in an error message — never a token, a code or a response body.
+   * forceRefresh (F26): the mail-status diagnostic must prove the
+   * STORED refresh token is still valid — a cached token would mask
+   * a revoked/expired refresh token until it expires.
+   */
+  private async getGmailAccessToken(forceRefresh = false): Promise<string> {
+    const now = Date.now();
+    if (
+      !forceRefresh &&
+      this.gmailAccessToken &&
+      this.gmailAccessToken.expiresAt > now + 60_000
+    ) {
+      return this.gmailAccessToken.token;
+    }
+    const res = await this.gmailFetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: this.gmailClientId as string,
+        client_secret: this.gmailClientSecret as string,
+        refresh_token: this.gmailRefreshToken as string,
+      }).toString(),
+    });
+    if (!res.ok) {
+      throw new Error(`Gmail API token refresh failed: HTTP ${res.status}`);
+    }
+    const data = (await res.json()) as {
+      access_token?: string;
+      expires_in?: number;
+    };
+    if (!data.access_token) {
+      throw new Error('Gmail API token refresh failed: no access_token');
+    }
+    this.gmailAccessToken = {
+      token: data.access_token,
+      expiresAt: now + Number(data.expires_in ?? 3600) * 1000,
+    };
+    return data.access_token;
+  }
+
+  /**
+   * R50 — build the RFC 822 message (multipart/alternative,
+   * text + HTML, same content as the SMTP path) and return it as a
+   * base64url string for gmail.users.messages.send. The Subject is
+   * Arabic, so it is encoded as an RFC 2047 encoded-word; everything
+   * else in the headers is ASCII.
+   */
+  private buildGmailRaw(
+    to: string,
+    subject: string,
+    text: string,
+    html: string,
+  ): string {
+    const boundary = 'diarb-negm-' + randomBytes(16).toString('hex');
+    const encodedSubject = `=?UTF-8?B?${Buffer.from(subject, 'utf8').toString('base64')}?=`;
+    // Coverage-mail P2-11: never let CR/LF in From/To inject headers.
+    const cleanHeader = (v: string) =>
+      String(v)
+        .replace(/[\r\n]+/g, ' ')
+        .trim();
+    const parts = [
+      `From: ${cleanHeader(this.from)}`,
+      `To: ${cleanHeader(to)}`,
+      `Subject: ${encodedSubject}`,
+      'MIME-Version: 1.0',
+      `Content-Type: multipart/alternative; boundary="${boundary}"`,
+      '',
+      `--${boundary}`,
+      'Content-Type: text/plain; charset="UTF-8"',
+      'Content-Transfer-Encoding: 8bit',
+      '',
+      text,
+      '',
+      `--${boundary}`,
+      'Content-Type: text/html; charset="UTF-8"',
+      'Content-Transfer-Encoding: 8bit',
+      '',
+      html,
+      '',
+      `--${boundary}--`,
+      '',
+    ].join('\r\n');
+    return Buffer.from(parts, 'utf8').toString('base64url');
+  }
+
+  /**
+   * R50 — send one message through the Gmail API (HTTPS, port 443).
+   * Throws on any non-2xx response; the error carries only the HTTP
+   * status, never the message content (which holds the code).
+   */
+  private async sendViaGmailApi(
+    email: string,
+    subject: string,
+    text: string,
+    html: string,
+  ): Promise<void> {
+    const token = await this.getGmailAccessToken();
+    const res = await this.gmailFetch(
+      'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          raw: this.buildGmailRaw(email, subject, text, html),
+        }),
+      },
+    );
+    if (!res.ok) {
+      throw new Error(`Gmail API send failed: HTTP ${res.status}`);
+    }
+  }
+
+  /**
+   * R49 — resolve the SMTP host to an IPv4 address with getaddrinfo.
+   * A literal IP as `host` makes nodemailer skip its own resolution
+   * (it short-circuits for IPs) and connect straight to IPv4. An
+   * already-literal host is returned unchanged. Throws when the host
+   * has no IPv4 address — the send then fails closed instead of
+   * timing out against an unreachable IPv6/gateway address.
+   */
+  // حلّ اسم مضيف SMTP إلى IPv4 صراحة (الخادم بلا IPv6) قبل الاتصال.
+  async resolveSmtpIpv4(host: string): Promise<string> {
+    if (net.isIP(host)) return host;
+    const { address } = await dns.promises.lookup(host, { family: 4 });
+    return address;
+  }
+
+  /**
+   * R49 — build a transport for THIS send, against a freshly resolved
+   * IPv4 address. `tls.servername` keeps TLS SNI / certificate
+   * checks on the real hostname even though `host` is a literal IP.
+   */
+  private async getTransporter(): Promise<nodemailer.Transporter> {
+    const host = this.smtpHost as string;
+    const ipv4 = await this.resolveSmtpIpv4(host);
+    return nodemailer.createTransport({
+      host: ipv4,
+      port: this.smtpPort,
+      secure: this.smtpSecure,
+      // Coverage-mail P1-4: STARTTLS is MANDATORY on the plain
+      // port — without requireTLS a MITM stripping the STARTTLS
+      // advertisement downgrades credentials + codes to plaintext.
+      // Loopback relay exception: credentials to 127.0.0.1/::1/
+      // localhost never traverse a network a MITM can strip.
+      requireTLS:
+        !this.smtpSecure &&
+        !['127.0.0.1', '::1', 'localhost'].includes(host.toLowerCase()),
+      auth: this.smtpUser
+        ? { user: this.smtpUser, pass: this.smtpPass }
+        : undefined,
+      // R49: `host` is a literal IP, so TLS SNI / certificate checks
+      // must use the real hostname. nodemailer copies options.tls
+      // into the TLS socket opts on BOTH the secure (465) and the
+      // STARTTLS-upgrade (587) paths, so tls.servername covers both.
+      // (nodemailer 10.6.6 bundles its own types — @types/nodemailer
+      // was dropped — and also accepts a top-level `servername`;
+      // tls.servername is kept as the proven R49 form.)
+      tls: { servername: host },
+      ...SMTP_TIMEOUTS,
+    });
+  }
+
+  // أرسل كود التفعيل المكوّن من 6 أرقام إلى إيميل المستخدم الحقيقي؛ فشل الإرسال لا يمنع إنشاء الحساب (يُفعَّل يدويًا من الإدارة).
+  async sendActivationCode(
+    email: string,
+    code: string,
+    fullName: string,
+    kind: 'activation' | 'password_reset' = 'activation',
+  ): Promise<{ sent: boolean; transport: 'smtp' | 'file' | 'gmail-api' }> {
+    const reset = kind === 'password_reset';
+    if (isProductionLike() && isUndeliverableEmailDomain(email)) {
+      this.log.warn(
+        `activation email suppressed for undeliverable domain: ${redactLogString(email)}`,
+      );
+      throw new ServiceUnavailableException(
+        'البريد الإلكتروني غير صالح — أدخل بريدًا حقيقيًا يقدر يستقبل كود التفعيل',
+      );
+    }
+    // P1-6: بريد ثنائي اللغة دائمًا (لغة الحساب قد لا تكون
+    // معروفة وقت التفعيل) — لا عربي فقط.
+    const subject = reset
+      ? 'كود إعادة تعيين كلمة المرور في منصة ديرب نجم — Diarb Negm password reset code'
+      : 'كود تفعيل حسابك في منصة ديرب نجم — Diarb Negm account activation code';
+    const text =
+      `أهلًا ${fullName || 'بك'}،\n\n` +
+      (reset
+        ? `كود إعادة تعيين كلمة مرور حسابك في «المنصة الخدمية - ديرب نجم» هو:\n\n${code}\n\n` +
+          `الكود صالح لمدة 10 دقائق. دخّله في التطبيق مع كلمة المرور الجديدة.\n` +
+          `ولو ماطلبتش إعادة تعيين كلمة المرور، تجاهل الرسالة دي وكلمة مرورك زي ما هي.`
+        : `كود تفعيل حسابك في «المنصة الخدمية - ديرب نجم» هو:\n\n${code}\n\n` +
+          `الكود صالح لمدة 10 دقائق. دخّله في التطبيق عشان تفعّل حسابك.\n` +
+          `ولو ماطلبتش تعمل الحساب ده، تجاهل الرسالة دي.`) +
+      `\n\n---\nHello ${fullName || 'there'},\n\n` +
+      (reset
+        ? `Your Diarb Negm password reset code is:\n\n${code}\n\n` +
+          `The code is valid for 10 minutes. Enter it in the app with your new password.\n` +
+          `If you did not request a password reset, ignore this message; your password is unchanged.`
+        : `Your Diarb Negm account activation code is:\n\n${code}\n\n` +
+          `The code is valid for 10 minutes. Enter it in the app to activate your account.\n` +
+          `If you did not create this account, ignore this message.`);
+    const html =
+      `<div dir="rtl" style="font-family:Tahoma,Arial,sans-serif;line-height:1.8">` +
+      `<p>أهلًا ${escapeHtml(fullName || 'بك')}،</p>` +
+      `<p>${reset ? 'كود إعادة تعيين كلمة مرور حسابك' : 'كود تفعيل حسابك'} في «المنصة الخدمية - ديرب نجم» هو:</p>` +
+      `<p dir="ltr" style="font-size:28px;font-weight:bold;letter-spacing:6px;text-align:center">${escapeHtml(code)}</p>` +
+      `<p>الكود صالح لمدة 10 دقائق. ${reset ? 'دخّله في التطبيق مع كلمة المرور الجديدة.' : 'دخّله في التطبيق عشان تفعّل حسابك.'}</p>` +
+      `<p style="color:#666;font-size:13px">${reset ? 'ولو ماطلبتش إعادة تعيين كلمة المرور، تجاهل الرسالة دي وكلمة مرورك زي ما هي.' : 'ولو ماطلبتش تعمل الحساب ده، تجاهل الرسالة دي.'}</p>` +
+      `<hr /><div dir="ltr" lang="en" style="text-align:left">` +
+      `<p>Hello ${escapeHtml(fullName || 'there')},</p>` +
+      `<p>Your ${reset ? 'password reset' : 'account activation'} code for Diarb Negm is:</p>` +
+      `<p style="font-size:28px;font-weight:bold;letter-spacing:6px;text-align:center">${escapeHtml(code)}</p>` +
+      `<p>The code is valid for 10 minutes. ${reset ? 'Enter it in the app with your new password.' : 'Enter it in the app to activate your account.'}</p>` +
+      `<p style="color:#666;font-size:13px">${reset ? 'If you did not request a password reset, ignore this message; your password is unchanged.' : 'If you did not create this account, ignore this message.'}</p></div>` +
+      `</div>`;
+
+    return this.deliver(email, subject, text, html, {
+      code,
+      label: 'activation email',
+      failMessage: reset
+        ? 'تعذّر إرسال كود إعادة تعيين كلمة المرور — خدمة البريد مش متاحة دلوقتي؛ حاول مرة أخرى بعد شوية'
+        : 'تعذّر إرسال كود التفعيل — خدمة البريد مش متاحة دلوقتي؛ حسابك اتعمل وتقدر تطلب كود جديد من «إعادة إرسال الكود»',
+      noTransportMessage: reset
+        ? 'خدمة البريد مش مهيأة على الخادم — ماينفعش نبعت كود إعادة التعيين دلوقتي، كلّم إدارة المنصة'
+        : 'خدمة البريد مش مهيأة على الخادم — ماينفعش نبعت بريد التفعيل دلوقتي، كلّم إدارة المنصة',
+    });
+  }
+
+  /** إشعار بريدي عام بلا كود (adv-extra-admin P1-1: تنبيه وسيلة
+   *  الاتصال القديمة/الجديدة عند تغيير بريد/هاتف حساب من الإدارة).
+   *  نفس وسائل النقل ونفس الفشل المغلق؛ المتصل يعامله best-effort. */
+  async sendNoticeEmail(
+    email: string,
+    subject: string,
+    bodyText: string,
+    fullName: string,
+  ): Promise<{ sent: boolean; transport: 'smtp' | 'file' | 'gmail-api' }> {
+    if (isProductionLike() && isUndeliverableEmailDomain(email)) {
+      throw new ServiceUnavailableException(
+        'البريد الإلكتروني غير صالح — أدخل بريدًا حقيقيًا يقدر يستقبل كود التفعيل',
+      );
+    }
+    // Coverage-mail P2-1: admin notice mail is bilingual like the
+    // activation mail (Arabic body + English footer note).
+    const text =
+      `أهلًا ${fullName || 'بك'}،\n\n${bodyText}` +
+      `\n\n---\nHello ${fullName || 'there'}, this is an account notice from Diarb Negm. ` +
+      `If you did not expect it, contact platform support.`;
+    const html =
+      `<div dir="rtl" style="font-family:Tahoma,Arial,sans-serif;line-height:1.8">` +
+      `<p>أهلًا ${escapeHtml(fullName || 'بك')}،</p>` +
+      `<p>${escapeHtml(bodyText).replace(/\n/g, '<br>')}</p>` +
+      `</div>`;
+    return this.deliver(email, subject, text, html, {
+      label: 'notice email',
+      failMessage:
+        'تعذّر إرسال بريد الإشعار — خدمة البريد مش متاحة دلوقتي؛ حاول مرة أخرى بعد شوية',
+      noTransportMessage:
+        'خدمة البريد مش مهيأة على الخادم — ماينفعش نبعت بريد الإشعار دلوقتي، كلّم إدارة المنصة',
+    });
+  }
+
+  private async deliver(
+    email: string,
+    subject: string,
+    text: string,
+    html: string,
+    opts: {
+      code?: string;
+      label: string;
+      failMessage: string;
+      noTransportMessage: string;
+    },
+  ): Promise<{ sent: boolean; transport: 'smtp' | 'file' | 'gmail-api' }> {
+    // Coverage-mail P2-10 global ceiling (see sendLog): bounded
+    // per-process; per-mailbox + HTTP caps remain the other layers.
+    if (this.isGmailApi() || this.smtpHost) {
+      const now = Date.now();
+      this.sendLog = this.sendLog.filter((x) => now - x.at < 24 * 3600_000);
+      const hourCap = Number(process.env.MAIL_GLOBAL_HOUR_CAP) || 200;
+      const dayCap = Number(process.env.MAIL_GLOBAL_DAY_CAP) || 450;
+      const lastHour = this.sendLog.filter((x) => now - x.at < 3600_000);
+      const distinctDay = new Set(this.sendLog.map((x) => x.to)).size;
+      if (
+        lastHour.length >= hourCap ||
+        this.sendLog.length >= dayCap ||
+        (distinctDay >= dayCap && !this.sendLog.some((x) => x.to === email))
+      ) {
+        this.log.warn(
+          `mail global cap reached (hour=${lastHour.length}/${hourCap} day=${this.sendLog.length}/${dayCap}) — send refused`,
+        );
+        throw new ServiceUnavailableException(
+          'خدمة البريد وصلت لحد الإرسال المؤقت — حاول مرة أخرى بعد شوية',
+        );
+      }
+      this.sendLog.push({ at: now, to: email.toLowerCase() });
+    }
+    // R50 — Gmail API first: on Render (free) SMTP ports are blocked,
+    // so the HTTPS API is the only production transport there. It
+    // takes priority over SMTP whenever it is configured, so a host
+    // that blocks SMTP still sends. A failure here throws — the send
+    // must never silently fall through to the file outbox or to a
+    // "code sent" toast with no email behind it. (R51: Render is out
+    // — card-gated — and production is Railway, where SMTP is blocked
+    // too; the Gmail API is the production transport on Railway.)
+    // جولة إصلاح تدقيق الأدوار (F26): أي فشل نقل (تجديد توكن Gmail،
+    // إرسال Gmail API، اتصال SMTP، مهلة) كان يُرمى كـ Error عادي
+    // فيتحول في الفلتر العام إلى 500 «Internal server error» بلا أي
+    // معنى — والعميل يرى فشلًا مبهمًا رغم أن حسابه أُنشئ بنجاح وأن
+    // إعادة الإرسال ممكنة. الفشل هنا 503 صريح برسالة واضحة (بلا أي
+    // سر أو كود أو نص استجابة)، والحساب يبقى قائمًا لإعادة الإرسال
+    // عبر POST /auth/resend-code أو التفعيل اليدوي من المالك.
+    if (this.isGmailApi()) {
+      try {
+        await this.sendViaGmailApi(email, subject, text, html);
+      } catch (e) {
+        this.log.warn(
+          `${opts.label} via Gmail API failed for ${redactLogString(email)}: ${redactLogString((e as Error)?.message ?? 'unknown error')}`,
+        );
+        throw new ServiceUnavailableException(opts.failMessage);
+      }
+      // Log the recipient only — never the code.
+      this.log.log(
+        `${opts.label} sent via Gmail API to ${redactLogString(email)}`,
+      );
+      return { sent: true, transport: 'gmail-api' };
+    }
+
+    if (this.smtpHost) {
+      // R49: resolve IPv4 fresh for this send (see getTransporter).
+      try {
+        const transporter = await this.getTransporter();
+        await transporter.sendMail({
+          from: this.from,
+          to: email,
+          subject,
+          text,
+          html,
+        });
+      } catch (e) {
+        this.log.warn(
+          `${opts.label} via SMTP failed for ${redactLogString(email)}: ${redactLogString((e as Error)?.message ?? 'unknown error')}`,
+        );
+        throw new ServiceUnavailableException(opts.failMessage);
+      }
+      // Log the recipient only — never the code.
+      this.log.log(`${opts.label} sent via SMTP to ${redactLogString(email)}`);
+      return { sent: true, transport: 'smtp' };
+    }
+
+    // File outbox is a test affordance: explicit local dev/test on
+    // a non-production-like env only. Production-like (Railway
+    // markers, NODE_ENV=production) or a bare NODE_ENV-unset boot
+    // with no real transport fails closed — codes are never
+    // written to a readable file on a live-shaped deploy.
+    if (!testAffordancesAllowed()) {
+      throw new ServiceUnavailableException(opts.noTransportMessage);
+    }
+
+    // Local dev/test only: file outbox for the E2E harness.
+    // P2-11: dev outbox holds codes in plaintext — owner-only mode.
+    fs.mkdirSync(this.outboxDir, { recursive: true, mode: 0o700 });
+    const entry = {
+      to: email,
+      subject,
+      ...(opts.code ? { code: opts.code } : {}),
+      text,
+      at: new Date().toISOString(),
+    };
+    fs.appendFileSync(
+      path.join(this.outboxDir, 'outbox.jsonl'),
+      JSON.stringify(entry) + '\n',
+      { mode: 0o600 },
+    );
+    this.log.log(
+      `${opts.label} written to file outbox for ${redactLogString(email)}`,
+    );
+    return { sent: true, transport: 'file' };
+  }
+
+  /**
+   * Test-only helper: the latest file-outbox code for an email address.
+   * Returns null when nothing was recorded (including whenever SMTP is
+   * configured — the code then exists only in the real inbox).
+   */
+  // آخر كود تفعيل كُتب في ملف التطوير المحلي (للتطوير فقط — لا يُستخدم في الإنتاج).
+  lastFileCode(email: string): string | null {
+    // Never serve a stale outbox: not in production-like / bare
+    // boots, and not when a real transport is configured (the code
+    // then exists only in the real inbox).
+    if (!testAffordancesAllowed()) return null;
+    if (this.isGmailApi() || this.smtpHost) return null;
+    const file = path.join(this.outboxDir, 'outbox.jsonl');
+    if (!fs.existsSync(file)) return null;
+    const lines = fs
+      .readFileSync(file, 'utf8')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        const e = JSON.parse(lines[i]) as { to?: string; code?: string };
+        if (e.to === email && e.code) return String(e.code);
+      } catch {
+        // Skip a corrupt line; keep scanning older entries.
+      }
+    }
+    return null;
+  }
+}
+
+// هروب نص قبل وضعه في بريد HTML حتى لا يكسر التنسيق.
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
