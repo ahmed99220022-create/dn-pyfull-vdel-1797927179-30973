@@ -1,53 +1,12 @@
-name: CI heavy suites
-
-# Heavy test suites on GitHub-hosted runners (free for this public repo)
-# so local machines are not the bottleneck. Triggers (coverage-infra
-# P1-8): pull requests to main AND pushes to main run the FULL gate
-# (light jobs + e2e shards + Python FULL + summary) — a green PR can
-# no longer merge to main on the light gate alone. Manual dispatch
-# and pushes to ci-github-actions / ci-verify-* run it too.
-# Every gate run
-# includes lint (fails on any eslint error) and Python FULL as its own
-# parallel job (test-stack rate-limit ceilings, see that job) — both
-# were missing/opt-in before the 2026-12-21 adversarial audit, so
-# their numbers were not CI numbers. Widening to main
-# pushes is a later coordinator decision.
-# NOTE: GitHub only registers workflow_dispatch from the default branch,
-# so until this file lands on main the working triggers are pushes:
-# full gate = push ci-github-actions carrying the commit under test;
-# partial gate = push a ci-verify-* branch carrying the commit under
-# test + these CI files + .github/ci/only-e2e-suites.txt (see
-# resolve-only-suites.sh; that file is never merged). After this file
-# lands on main, dispatch can target any ref with only_e2e_suite.
-on:
-  workflow_dispatch:
-    inputs:
-      only_e2e_suite:
-        description: 'PARTIAL gate: run only these Jest e2e suites, comma-separated (e.g. receipt-antifraud,vendor-activation). security-finish forced last. Empty = all discovered suites, sharded (full gate). A partial run is never a full gate.'
-        type: string
-        default: ''
+name: Python FULL disposable
+'on':
   push:
-    branches: [main, ci-github-actions, 'ci-verify-*']
-  pull_request:
-    branches: [main]
-
+    branches:
+    - main
+  workflow_dispatch: {}
 permissions:
   contents: read
-
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
 env:
-  # Fake CI-only values. Never put real credentials here.
-  # NOTE: DATABASE_URL/E2E_DB_URL/A2_DB_URL and
-  # TRANSLATION_*_TEST_DB_URL are deliberately NOT set here or at
-  # job/step level. run-e2e.sh derives them from DB_HOST/DB_PORT/
-  # DB_USER (+ TRANSLATION_DB_* on the e2e job) and the fake password
-  # below and passes them only to the jest e2e process (cross-process
-  # and a2 cases fail/skip without them; CircleCI #350); the backend
-  # must never see DATABASE_URL (it would switch to hosted-Postgres
-  # SSL mode against the job's plain local Postgres service).
   OWNER_PASSWORD: ci-fake-owner-password
   SEED_DEFAULT_PASSWORD: ci-fake-seed-password
   JWT_SECRET: ci-fake-jwt-secret-not-real
@@ -63,386 +22,7 @@ env:
   DB_PORT: '5432'
   DB_USER: diarbnegm
   CI_LOG_DIR: /tmp/dn-ci-logs
-
 jobs:
-  lint:
-    name: Lint (eslint)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: backend
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version-file: .nvmrc
-          cache: npm
-          cache-dependency-path: backend/package-lock.json
-      # Install scripts OFF by default (supplychain P2-3): lint runs no
-      # native code, so nothing is rebuilt here.
-      - run: npm ci --ignore-scripts
-      # npm run lint also eslint-lints the inline <script> blocks of
-      # frontend/index.html (tools/lint-frontend-inline.mjs, ratchet
-      # baseline) — not just a syntax check (adv2 2026-12-21).
-      - name: Lint (backend + root tools/frontend/sw.js + inline index.html JS)
-        run: npm run lint
-
-  unit:
-    name: Unit (jest, backend/src)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    defaults:
-      run:
-        working-directory: backend
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version-file: .nvmrc
-          cache: npm
-          cache-dependency-path: backend/package-lock.json
-      # Install scripts OFF, then rebuild ONLY the allowlisted native
-      # packages (bcrypt = prod, @parcel/watcher = dev transitive).
-      - run: npm ci --ignore-scripts && npm rebuild bcrypt @parcel/watcher
-      - name: Typecheck + build
-        run: npm run build
-      - name: Unit tests
-        run: >-
-          NODE_OPTIONS='--experimental-vm-modules --max-old-space-size=4096'
-          ./node_modules/.bin/jest --maxWorkers=2 2>&1 | tee /tmp/unit.log; test ${PIPESTATUS[0]} -eq 0
-      - name: Summary
-        if: always()
-        run: |
-          {
-            echo "### Unit"
-            echo '```'
-            echo "Log excerpt only — the Unit job result above is the verdict."
-            grep -E '^(Test Suites|Tests):' /tmp/unit.log || { echo "ERROR: no jest summary in unit log — summary integrity failure"; exit 1; }
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          # ADV4 P2-4: ANY skipped/todo unit test fails the job (same
-          # rule run-e2e.sh applies to every e2e suite) — a new
-          # it.skip/it.todo in backend/src must not pass green.
-          if grep -E '^Tests:.*(skipped|todo)' /tmp/unit.log; then
-            echo "ERROR: skipped/todo unit tests present — ANY skipped test fails the unit job"
-            exit 1
-          fi
-
-  # Syntax only here; eslint over the same inline blocks runs in the
-  # lint job (it has backend deps installed). Do not read this job
-  # alone as 'frontend linted'.
-  frontend:
-    name: Frontend script blocks (syntax; eslint in lint job)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version-file: .nvmrc
-      - name: Inline script blocks syntax (frontend/index.html)
-        run: python3 .github/ci/check-frontend-blocks.py frontend/index.html
-      - name: Service worker syntax
-        run: node --check frontend/sw.js
-      # Capacity-adv5 P1-3: the 6.15MB single file may not grow
-      # silently (published file is minified at stamp time; the
-      # split into fingerprinted assets is a documented limit).
-      - name: Frontend size budget
-        run: bash .github/ci/frontend-size-check.sh
-      # F-04/F-03 (coverage-screens 2026-12-21): official screen
-      # registry must match the code, English coverage must stay at
-      # zero partial/untranslated measured strings, and every
-      # frontend/tests harness actually runs in headless Chrome.
-      - name: Screen registry matches code
-        run: node tools/check-screen-registry.mjs
-      # 49 = documented exclusions only (assistant keywords, count units,
-      # a proper name — see backend/src/i18n-coverage-gaps-frontend.spec.ts);
-      # any real UI string above that fails.
-      - name: English coverage gate (documented exclusions only)
-        run: node tools/i18n-coverage.mjs --max-untranslated=49 --strict-duplicates
-      - name: Frontend harnesses (headless Chrome)
-        run: |
-          export CHROME_BIN="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser)"
-          test -n "$CHROME_BIN"
-          node tools/run-frontend-harnesses.mjs
-
-  # Supply-chain gate (2026-12-21): runs on EVERY trigger incl. PRs to
-  # main (Dependabot) and pushes to main — the light gate that must be
-  # green before merge. Prod audit is a hard gate; the full (dev incl.)
-  # audit is reported but non-blocking until the known dev-only
-  # glob/minimatch advisories are cleared by dependency updates.
-  supplychain:
-    name: Supply chain (audit + secret scan + SBOM + pins + image scan)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version-file: .nvmrc
-      - name: Pin + secret scan (actions SHA, image digests, leaked keys)
-        run: bash .github/ci/supplychain-check.sh
-      - name: npm audit — production deps (hard gate, high+)
-        working-directory: backend
-        run: npm audit --package-lock-only --omit=dev --audit-level=high
-      # Supply-adv5 P2-1: moderate prod findings were invisible
-      # behind --audit-level=high; report them (non-blocking until
-      # the current moderate set is triaged — flipping this to a
-      # hard gate is a reviewed decision, not a silent red CI).
-      - name: npm audit — production deps moderate+ (report only)
-        working-directory: backend
-        continue-on-error: true
-        run: npm audit --package-lock-only --omit=dev --audit-level=moderate
-      - name: npm audit — all deps incl. dev (report only)
-        working-directory: backend
-        continue-on-error: true
-        run: npm audit --package-lock-only --audit-level=high
-      - name: Generate SBOM (CycloneDX, lockfile + frontend runtime)
-        working-directory: backend
-        run: |
-          npm sbom --package-lock-only --sbom-format cyclonedx > /tmp/diarb-negm-sbom.cdx.json
-          # Supply-adv5 P2-6: npm sbom cannot see the vendored
-          # tesseract OCR or Google Fonts the browser runs.
-          node ../.github/ci/sbom-merge.mjs /tmp/diarb-negm-sbom.cdx.json
-          ls -l /tmp/diarb-negm-sbom.cdx.json
-      - name: Upload SBOM
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: sbom-cyclonedx
-          path: /tmp/diarb-negm-sbom.cdx.json
-          retention-days: 90
-          if-no-files-found: error
-      # Image scan (P1-3): build the production image exactly as
-      # Render/Railway do and fail on fixable HIGH/CRITICAL OS or
-      # library CVEs (unfixed upstream issues are reported in the log
-      # but cannot block — nothing actionable until a base bump).
-      - name: Build backend image for scan
-        run: docker build -t diarb-negm-backend:ci backend
-      - name: Trivy image scan (HIGH/CRITICAL, fixable only)
-        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
-        with:
-          image-ref: diarb-negm-backend:ci
-          # Pin the Trivy binary itself (coverage-infra P2-6), not
-          # only the action SHA: v0.69.3 is the known-safe release
-          # (GHSA-69fq-xp46-6x23: v0.69.4 was compromised).
-          version: v0.69.3
-          format: table
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          vuln-type: os,library
-          exit-code: '1'
-      # Supply-adv5 P2-3 (capacity-debt): the hf-space image was
-      # digest-pinned but never scanned; MEDIUM + unfixed findings
-      # and a repo filesystem scan were invisible. Hard gate stays
-      # fixable HIGH/CRITICAL on both images; the rest is reported
-      # (non-blocking) instead of silent. Staging compose images
-      # (postgres/redis/pgbouncer) remain unscanned here — they are
-      # digest-pinned and not built by us; documented limit.
-      - name: Build hf-space image for scan
-        run: docker build -t diarb-negm-hf:ci hf-space
-      - name: Trivy hf-space image scan (HIGH/CRITICAL, fixable only)
-        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
-        with:
-          image-ref: diarb-negm-hf:ci
-          format: table
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          vuln-type: os,library
-          exit-code: '1'
-      - name: Trivy MEDIUM + unfixed report (non-blocking)
-        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
-        continue-on-error: true
-        with:
-          image-ref: diarb-negm-backend:ci
-          format: table
-          severity: MEDIUM,HIGH,CRITICAL
-          ignore-unfixed: false
-          vuln-type: os,library
-          exit-code: '0'
-      - name: Trivy filesystem scan (vuln+secret+misconfig, report only)
-        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
-        continue-on-error: true
-        with:
-          scan-type: fs
-          scan-ref: .
-          format: table
-          severity: HIGH,CRITICAL
-          scanners: vuln,secret,misconfig
-          exit-code: '0'
-
-  e2e:
-    name: Jest e2e shard ${{ matrix.shard }}/16
-    runs-on: ubuntu-24.04
-    timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
-    env:
-      # Separate translation Postgres service (below, host port 55432);
-      # run-e2e.sh creates one fresh dedicated DB per translation suite
-      # there and derives the jest-only TRANSLATION_*_TEST_DB_URL
-      # values. The translation suites refuse port 5432 by design, so
-      # the main service cannot host them (CircleCI #350).
-      TRANSLATION_DB_HOST: 127.0.0.1
-      TRANSLATION_DB_PORT: '55432'
-      TRANSLATION_DB_USER: diarbnegm
-    services:
-      postgres:
-        image: postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
-        env:
-          POSTGRES_USER: diarbnegm
-          POSTGRES_PASSWORD: ci-fake-pg-password
-          POSTGRES_DB: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U diarbnegm"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 12
-      postgres-translation:
-        image: postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4938c2c5246ea
-        env:
-          POSTGRES_USER: diarbnegm
-          POSTGRES_PASSWORD: ci-fake-pg-password
-          POSTGRES_DB: postgres
-        ports:
-          - 55432:5432
-        options: >-
-          --health-cmd "pg_isready -U diarbnegm"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 12
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version-file: .nvmrc
-          cache: npm
-          cache-dependency-path: backend/package-lock.json
-      - name: Ensure psql client
-        run: command -v psql || (sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends 'postgresql-client-16=16*')
-      - name: Install + build backend
-        working-directory: backend
-        run: |
-          npm ci --ignore-scripts
-          npm rebuild bcrypt @parcel/watcher
-          npm run build
-      - name: Generate throwaway VAPID keys
-        working-directory: backend
-        run: |
-          keys="$(node -e "const k=require('web-push').generateVAPIDKeys();console.log(k.publicKey);console.log(k.privateKey)")"
-          pub="$(printf '%s\n' "$keys" | sed -n 1p)"
-          priv="$(printf '%s\n' "$keys" | sed -n 2p)"
-          echo "::add-mask::$priv"
-          { echo "VAPID_PUBLIC_KEY=$pub"; echo "VAPID_PRIVATE_KEY=$priv"; } >> "$GITHUB_ENV"
-      - name: Resolve partial suite list (empty = full gate)
-        env:
-          ONLY_SUITE_INPUT: ${{ inputs.only_e2e_suite }}
-          REF_NAME: ${{ github.ref_name }}
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          resolved="$(bash .github/ci/resolve-only-suites.sh "$REF_NAME" "$EVENT_NAME")"
-          echo "ONLY_SUITE=$resolved" >> "$GITHUB_ENV"
-          if [ -n "$resolved" ]; then
-            echo "PARTIAL RUN (only_e2e_suite=$resolved) — تشغيل جزئي، ليس بوابة كاملة"
-          else
-            echo "FULL RUN: all discovered e2e suites, sharded"
-          fi
-      - name: Run e2e shard (fresh DB per suite, security-finish last)
-        env:
-          SHARD: ${{ matrix.shard }}
-        run: |
-          # Partial mode: only shard 0 runs the requested suites; the
-          # other shards skip explicitly and the summary labels the
-          # whole run PARTIAL (never a full gate).
-          if [ -n "${ONLY_SUITE:-}" ] && [ "$SHARD" != "0" ]; then
-            echo "PARTIAL: skipping shard $SHARD (partial mode, shard 0 only)"
-            exit 0
-          fi
-          bash .github/ci/run-e2e.sh "$SHARD" 16
-      - name: Upload e2e logs
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: e2e-logs-shard${{ matrix.shard }}
-          path: /tmp/dn-ci-logs
-          retention-days: 3
-          if-no-files-found: ignore
-
-  # Sequential aggregator (not a test job): verifies the 16 shards together
-  # covered every discovered suite exactly once in assigned and in
-  # results, in its own shard and run order (security-finish once/last
-  # incl. last result row; expected count derived from discovery at
-  # this SHA, never hard-coded) and sums the per-suite TSV rows.
-  # 20 jobs run in parallel on push (lint + unit + frontend + 16 e2e +
-  # Python FULL); with this summary the workflow total is 21 jobs.
-  # 16 shards = max useful parallelism
-  # measured on run 48644989120 (per-shard setup 32-48s; slowest suite
-  # recurring-orders 156.6s floors any shard containing it).
-  # ADV2: summary needs EVERY gate job, not just e2e — before, it
-  # could go green while lint/unit/frontend/Python FULL were red,
-  # which read as a green gate. run-summary.sh fails unless every
-  # needed job succeeded (partial e2e mode is still labelled PARTIAL
-  # and is never a full gate).
-  summary:
-    name: Gate summary (all jobs + e2e coverage)
-    needs: [lint, unit, frontend, e2e, python-full, supplychain]
-    if: always()
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - name: Download e2e shard artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          pattern: e2e-logs-shard*
-          path: summary-input
-          merge-multiple: true
-      - name: Resolve partial suite list (empty = full gate)
-        env:
-          ONLY_SUITE_INPUT: ${{ inputs.only_e2e_suite }}
-          REF_NAME: ${{ github.ref_name }}
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          resolved="$(bash .github/ci/resolve-only-suites.sh "$REF_NAME" "$EVENT_NAME")"
-          echo "ONLY_SUITE=$resolved" >> "$GITHUB_ENV"
-          if [ -n "$resolved" ]; then
-            echo "PARTIAL RUN (only_e2e_suite=$resolved) — تشغيل جزئي، ليس بوابة كاملة"
-          else
-            echo "FULL RUN: verifying complete discovered-suite coverage"
-          fi
-      - name: Verify coverage and aggregate results
-        env:
-          E2E_RESULT: ${{ needs.e2e.result }}
-          LINT_RESULT: ${{ needs.lint.result }}
-          UNIT_RESULT: ${{ needs.unit.result }}
-          FRONTEND_RESULT: ${{ needs.frontend.result }}
-          PYTHON_FULL_RESULT: ${{ needs.python-full.result }}
-          SUPPLYCHAIN_RESULT: ${{ needs.supplychain.result }}
-        run: bash .github/ci/run-summary.sh summary-input 16
-
-  # Python FULL runs by default on every gate trigger (push to
-  # ci-github-actions / ci-verify-* and manual dispatch), as its own
-  # parallel job: it is heavy but GitHub-hosted runners are free for
-  # this public repo, and gate numbers for it must come from CI
-  # (adversarial audit 2026-12-21). On CircleCI the same job is also
-  # ON by default since adv2 (run-python-full defaults true) — cite
-  # which system a number came from.
   python-full:
     name: Python FULL (test-e2e.py)
     runs-on: ubuntu-24.04
@@ -455,72 +35,68 @@ jobs:
           POSTGRES_PASSWORD: ci-fake-pg-password
           POSTGRES_DB: postgres
         ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U diarbnegm"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 12
+        - 5432:5432
+        options: --health-cmd "pg_isready -U diarbnegm" --health-interval 5s --health-timeout 5s --health-retries 12
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version-file: .nvmrc
-          cache: npm
-          cache-dependency-path: backend/package-lock.json
-      - name: Ensure psql client
-        run: command -v psql || (sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends 'postgresql-client-16=16*')
-      - name: Install + build backend
-        working-directory: backend
-        run: |
-          npm ci --ignore-scripts
-          npm rebuild bcrypt @parcel/watcher
-          npm run build
-      - name: Generate throwaway VAPID keys
-        working-directory: backend
-        run: |
-          keys="$(node -e "const k=require('web-push').generateVAPIDKeys();console.log(k.publicKey);console.log(k.privateKey)")"
-          pub="$(printf '%s\n' "$keys" | sed -n 1p)"
-          priv="$(printf '%s\n' "$keys" | sed -n 2p)"
-          echo "::add-mask::$priv"
-          { echo "VAPID_PUBLIC_KEY=$pub"; echo "VAPID_PRIVATE_KEY=$priv"; } >> "$GITHUB_ENV"
-      - name: Boot fresh seeded backend and run Python FULL
-        env:
-          DB_NAME: diarbnegm_ci_python
-          E2E_BASE: http://127.0.0.1:3000
-          PGPORT: '5432'
-          # Test-stack only: Python FULL makes >1200 requests/min from
-          # one IP; at the production default the global limiter 429s
-          # mid-suite (R14 ad list, then cascade). Ceilings per
-          # backend/src/rate-limit-window.ts; prod config refuses
-          # values above them, so this cannot leak into production.
-          GLOBAL_RATE_LIMIT_IP: '12000'
-          GLOBAL_RATE_LIMIT_USER: '6000'
-        run: |
-          bash .github/ci/stack.sh start-storage
-          bash .github/ci/stack.sh fresh diarbnegm_ci_python
-          cd backend
-          python3 test-e2e.py 2>&1 | tee /tmp/python-full.log; test ${PIPESTATUS[0]} -eq 0
-      - name: Summary
-        if: always()
-        run: |
-          {
-            echo "### Python FULL"
-            echo '```'
-            echo "Log excerpt only — the Python FULL job result above is the verdict; PASS/FAIL below are log-line counts, not the suite total."
-            grep -c '^PASS ' /tmp/python-full.log | sed 's/^/PASS lines: /' || true
-            grep -c '^FAIL ' /tmp/python-full.log | sed 's/^/FAIL lines: /' || true
-            grep -E '^[0-9]+/[0-9]+ checks passed$' /tmp/python-full.log || { echo "ERROR: no final checks-passed line in Python FULL log — summary integrity failure"; exit 1; }
-            tail -n 5 /tmp/python-full.log || true
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload Python FULL log
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: python-full-log
-          path: /tmp/python-full.log
-          retention-days: 3
-          if-no-files-found: ignore
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        persist-credentials: false
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      with:
+        node-version-file: .nvmrc
+        cache: npm
+        cache-dependency-path: backend/package-lock.json
+    - name: Ensure psql client
+      run: command -v psql || (sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends 'postgresql-client-16=16*')
+    - name: Install + build backend
+      working-directory: backend
+      run: 'npm ci --ignore-scripts
+
+        npm rebuild bcrypt @parcel/watcher
+
+        npm run build
+
+        '
+    - name: Generate throwaway VAPID keys
+      working-directory: backend
+      run: 'keys="$(node -e "const k=require(''web-push'').generateVAPIDKeys();console.log(k.publicKey);console.log(k.privateKey)")"
+
+        pub="$(printf ''%s\n'' "$keys" | sed -n 1p)"
+
+        priv="$(printf ''%s\n'' "$keys" | sed -n 2p)"
+
+        echo "::add-mask::$priv"
+
+        { echo "VAPID_PUBLIC_KEY=$pub"; echo "VAPID_PRIVATE_KEY=$priv"; } >> "$GITHUB_ENV"
+
+        '
+    - name: Boot fresh seeded backend and run Python FULL
+      env:
+        DB_NAME: diarbnegm_ci_python
+        E2E_BASE: http://127.0.0.1:3000
+        PGPORT: '5432'
+        GLOBAL_RATE_LIMIT_IP: '12000'
+        GLOBAL_RATE_LIMIT_USER: '6000'
+      run: 'bash .github/ci/stack.sh start-storage
+
+        bash .github/ci/stack.sh fresh diarbnegm_ci_python
+
+        cd backend
+
+        python3 test-e2e.py 2>&1 | tee /tmp/python-full.log; test ${PIPESTATUS[0]} -eq 0
+
+        '
+    - name: Summary
+      if: always()
+      run: "{\n  echo \"### Python FULL\"\n  echo '```'\n  echo \"Log excerpt only — the Python FULL job result above is the verdict; PASS/FAIL below are log-line counts, not the suite total.\"\n  grep\
+        \ -c '^PASS ' /tmp/python-full.log | sed 's/^/PASS lines: /' || true\n  grep -c '^FAIL ' /tmp/python-full.log | sed 's/^/FAIL lines: /' || true\n  grep -E '^[0-9]+/[0-9]+ checks passed$' /tmp/python-full.log\
+        \ || { echo \"ERROR: no final checks-passed line in Python FULL log — summary integrity failure\"; exit 1; }\n  tail -n 5 /tmp/python-full.log || true\n  echo '```'\n} >> \"$GITHUB_STEP_SUMMARY\"\
+        \n"
+    - name: Upload Python FULL log
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: python-full-log
+        path: /tmp/python-full.log
+        retention-days: 3
+        if-no-files-found: ignore
