@@ -1,0 +1,62 @@
+# Ultimate-infra: Cloudflare Pages response headers for the mirror
+# (https://diarb-negm.pages.dev). GitHub Pages ignores this file, so
+# the primary is unaffected; the publish step must copy _headers next
+# to index.html for the mirror to pick it up (see docs/ops-runbook.md).
+# Audit-api-edge M5 + blocker-privacy (merged): HSTS + CSP + COOP/CORP
+# + no-referrer. The app is one inline-script file, so script/style
+# keep 'unsafe-inline' (a nonce/hash CSP needs a build step);
+# everything else is locked down — no objects, no foreign framing,
+# scripts/workers only from self (OCR is self-hosted under
+# vendor/tesseract-5.1.1/, supply-adv5 P1-1 closed); localhost connect is NOT allowed
+# here (production mirror only — the source meta CSP keeps loopback
+# for the local gate/dev stack, stamp-version.sh strips it from the
+# published file, and on the mirror both policies intersect).
+# ADV6-UI/adv6-sec P2-1: connect-src is exact (API origin only;
+# migrating the backend updates it with DN_API_BASE_ALLOWLIST in one
+# reviewed deploy) and frame-src is 'none' (the app has no iframe).
+# Adv7-sec P2-4: media-src dropped https: (no external media in
+# the app), font-src dropped data: (Google fonts only),
+# manifest-src pinned 'self'. Residual bound: script/style
+# 'unsafe-inline' (single inline file; nonce/hash needs a build
+# step) and img-src https: (arbitrary vendor image URLs) stay
+# until the custom-domain/build decision — documented, not
+# claimed closed. microphone=(self) +
+# camera=(self): voice search/assistant and receipt capture need
+# them (microphone=() silently broke voice on the mirror).
+# NOTE: GitHub Pages (the primary) serves none of this — platform
+# limitation, tracked in the audit report.
+/*
+  Strict-Transport-Security: max-age=31536000; includeSubDomains
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: SAMEORIGIN
+  Referrer-Policy: no-referrer
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Resource-Policy: same-origin
+  Permissions-Policy: geolocation=(self), camera=(self), microphone=(self), payment=()
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' https: data: blob:; media-src 'self' data: blob:; manifest-src 'self'; connect-src 'self' https://diarb-negm-production.up.railway.app; worker-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'
+# Capacity P2-8: index.html is one huge file; never serve stale
+# code — max-age=0 + must-revalidate keeps ETag/304 revalidation.
+/index.html
+  Cache-Control: no-cache
+/
+  Cache-Control: no-cache
+/404.html
+  Cache-Control: no-cache
+/privacy.html
+  Cache-Control: no-cache
+/offline.html
+  Cache-Control: no-cache
+/version.json
+  Cache-Control: no-store
+/sw.js
+  Cache-Control: no-cache
+/manifest.webmanifest
+  Cache-Control: public, max-age=3600, stale-while-revalidate=3600
+/manifest-en.webmanifest
+  Cache-Control: public, max-age=3600, stale-while-revalidate=3600
+/*.png
+  Cache-Control: public, max-age=86400, stale-while-revalidate=86400
+# Vendored OCR assets: versioned path, bytes pinned by SHA256SUMS —
+# cache immutable for a year; a version bump is a new path.
+/vendor/*
+  Cache-Control: public, max-age=31536000, immutable

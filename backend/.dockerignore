@@ -1,0 +1,27 @@
+# R50 — keep the Docker build context small: never ship local
+# node_modules, build output, test outboxes or logs into the image.
+node_modules
+dist
+mail-outbox
+*.log
+test-results
+coverage
+.env
+# Audit-frontend-deep: env variants + key material must never enter
+# the build context (only .env itself was excluded before).
+.env.*
+!.env.example
+*.pem
+*.key
+.git
+# Supply-adv5 P2-9: mirror .gitignore credential exclusions so a
+# local credential file can never enter the build context/layers.
+*.p12
+*.pfx
+credentials*.json
+service-account*.json
+id_rsa*
+id_ed25519*
+*.enc
+__pycache__
+*.pyc
